@@ -24,4 +24,6 @@ set(LIBS
 
 setup_app(MODULE_NAME ${MODULE_NAME}
           LIBRARIES ${LIBS}
-          SOURCES cuvslam_api_launcher.cpp)
+          SOURCES cuvslam_api_launcher.cpp multisensor_utils.cpp)
+
+add_subdirectory(test)

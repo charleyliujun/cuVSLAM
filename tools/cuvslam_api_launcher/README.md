@@ -9,6 +9,24 @@ To track and save odometry poses:
 ./bin/cuvslam_api_launcher -edex=<edex file> -print_odom_poses=<path>
 ```
 
+### Multisensor Odometry
+
+Multisensor mode supports mixed RGB and RGB-D cameras with an optional IMU. It requires a build with
+`USE_CUNLS=ON`. IMU calibration and measurements are read automatically when the EDEX contains an IMU stream.
+
+```bash
+./bin/cuvslam_api_launcher \
+  --edex=<edex file> \
+  --cfg_odom_mode=4 \
+  --cfg_multisensor_depth_cameras=0,2 \
+  --cfg_depth_scale_factor=1.0 \
+  --print_odom_poses=<path>
+```
+
+The depth-camera list contains camera indices in the selected rig. It may be empty for a pure multi-camera RGB rig
+with at least one overlapping camera pair. The same settings can be provided under
+`odometry.multisensor_settings` in the YAML configuration file.
+
 ### Odometry + SLAM
 
 To enable SLAM and save both odometry and SLAM poses:
