@@ -16,6 +16,14 @@
  */
 
 #include "camera_rig_edex/camera_rig_edex.h"
+
+#include <algorithm>
+#include <fstream>
+#include <initializer_list>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
 #include "common/environment.h"
 #include "common/image.h"
 #include "common/include_gtest.h"
@@ -23,6 +31,139 @@
 
 namespace test {
 using namespace cuvslam;
+
+class TestableCameraRigEdex : public camera_rig_edex::CameraRigEdex {
+public:
+  TestableCameraRigEdex() : CameraRigEdex("") {}
+
+  int64_t GetFrameTimestamp(std::initializer_list<std::pair<CameraId, int64_t>> camera_timestamps) const {
+    Event event{};
+    event.type = EventType::Frame;
+    for (const auto& [camera_id, timestamp] : camera_timestamps) {
+      event.frame_metadata.camera[camera_id].timestamp_ns = timestamp;
+    }
+    return get_event_timestamp(event);
+  }
+
+  void SetFrameEvents(std::initializer_list<std::pair<CameraId, int64_t>> first_frame,
+                      std::initializer_list<std::pair<CameraId, int64_t>> last_frame) {
+    events_.clear();
+    AddFrameEvent(first_frame);
+    AddFrameEvent(last_frame);
+  }
+
+  void SetSingleFrame(CameraId camera_id, const std::string& filename, size_t camera_count) {
+    cameras_.clear();
+    cameras_.resize(camera_count);
+    events_.clear();
+    eventIndex_ = 0;
+    frameIndex_ = 0;
+
+    Event event{};
+    event.type = EventType::Frame;
+    event.frame_metadata.camera[camera_id].filename = filename;
+    event.frame_metadata.camera[camera_id].timestamp_ns = 100;
+    events_.push_back(std::move(event));
+  }
+
+  const void* GetCameraData(CameraId camera_id) const { return cameras_.at(camera_id).data.data(); }
+
+  bool ReadFrameMetadata(const std::string& filename, const std::vector<CameraId>& selected_cameras) {
+    useCameras_ = selected_cameras;
+    cameras_.clear();
+    cameras_.resize(selected_cameras.size());
+    events_.clear();
+    return read_frame_metadata(filename);
+  }
+
+  size_t GetEventCount() const { return events_.size(); }
+
+  std::vector<CameraId> GetEventCameraIds(size_t event_index) const {
+    std::vector<CameraId> camera_ids;
+    for (const auto& [camera_id, _] : events_.at(event_index).frame_metadata.camera) {
+      camera_ids.push_back(camera_id);
+    }
+    std::sort(camera_ids.begin(), camera_ids.end());
+    return camera_ids;
+  }
+
+private:
+  void AddFrameEvent(std::initializer_list<std::pair<CameraId, int64_t>> camera_timestamps) {
+    Event event{};
+    event.type = EventType::Frame;
+    for (const auto& [camera_id, timestamp] : camera_timestamps) {
+      event.frame_metadata.camera[camera_id].timestamp_ns = timestamp;
+    }
+    events_.push_back(std::move(event));
+  }
+};
+
+TEST(CameraRigEdex, FrameTimestampMatchesFirstCameraPassedToTrack) {
+  const TestableCameraRigEdex rig;
+
+  EXPECT_EQ(rig.GetFrameTimestamp({{2, 200}}), 200);
+  EXPECT_EQ(rig.GetFrameTimestamp({{2, 100}, {1, 150}}), 150);
+}
+
+TEST(CameraRigEdex, FirstAndLastTimestampsSupportPartialCameraGroups) {
+  TestableCameraRigEdex rig;
+  rig.SetFrameEvents({{2, 100}}, {{1, 300}});
+
+  EXPECT_EQ(rig.getFirstTimestamp(), 100);
+  EXPECT_EQ(rig.getLastTimestamp(), 300);
+}
+
+TEST(CameraRigEdex, EmptyFrameAndEventListTimestampsAreRejected) {
+  const TestableCameraRigEdex rig;
+
+  EXPECT_THROW(rig.GetFrameTimestamp({}), std::runtime_error);
+  EXPECT_THROW(rig.getFirstTimestamp(), std::runtime_error);
+  EXPECT_THROW(rig.getLastTimestamp(), std::runtime_error);
+}
+
+TEST(CameraRigEdex, PartialFrameUsesMatchingCameraBuffer) {
+  TestableCameraRigEdex rig;
+  rig.SetSingleFrame(2, CUVSLAM_TEST_ASSETS "sof/left.png", 3);
+
+  Sources sources;
+  Sources masks;
+  DepthSources depths;
+  Metas metas;
+  ASSERT_EQ(rig.getFrame(sources, metas, masks, depths), ErrorCode::S_True);
+
+  ASSERT_EQ(sources.size(), 3);
+  EXPECT_EQ(sources[2].data, rig.GetCameraData(2));
+  EXPECT_EQ(sources[0].data, nullptr);
+  EXPECT_EQ(sources[1].data, nullptr);
+  EXPECT_EQ(metas[2].camera_index, 2);
+}
+
+TEST(CameraRigEdex, FrameMetadataSkipsGroupsWithoutSelectedCameras) {
+  const std::string path = ::testing::TempDir() + "/partial_camera_groups.jsonl";
+  {
+    std::ofstream file(path);
+    file << R"({"frame_id":0,"cams":[{"id":0,"filename":"zero.png","timestamp":100}]})" << '\n'
+         << R"({"frame_id":1,"cams":[{"id":2,"filename":"two.png","timestamp":200}]})" << '\n'
+         << R"({"frame_id":2,"cams":[{"id":1,"filename":"one.png","timestamp":300}]})" << '\n';
+  }
+
+  TestableCameraRigEdex rig;
+  ASSERT_TRUE(rig.ReadFrameMetadata(path, {2}));
+  ASSERT_EQ(rig.GetEventCount(), 1);
+  EXPECT_EQ(rig.GetEventCameraIds(0), std::vector<CameraId>({0}));
+}
+
+TEST(CameraRigEdex, FrameMetadataRejectsFileWithoutSelectedCameras) {
+  const std::string path = ::testing::TempDir() + "/no_selected_camera_groups.jsonl";
+  {
+    std::ofstream file(path);
+    file << R"({"frame_id":0,"cams":[{"id":0,"filename":"zero.png","timestamp":100}]})" << '\n';
+  }
+
+  TestableCameraRigEdex rig;
+  EXPECT_FALSE(rig.ReadFrameMetadata(path, {2}));
+  EXPECT_EQ(rig.GetEventCount(), 0);
+}
 
 TEST(CameraRigEdex, DISABLED_ReadSequence) {
   const std::string sequenceFolder = cuvslam::Environment::GetVar(cuvslam::Environment::CUVSLAM_DATASETS);

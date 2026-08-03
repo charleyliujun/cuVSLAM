@@ -60,6 +60,9 @@ class Config(pydantic.BaseModel):
     num_workers: int = -1
     # Threshold used for syncing images in the same frame.
     sync_threshold_ns: int = int(0.001 * 10**9)
+    # Preserve unmatched images as partial camera groups instead of dropping them. This is intended
+    # for Multisensor mode; stereo and inertial modes generally require complete synchronized groups.
+    allow_partial_groups: bool = False
     # Width and height used to resize the extracted images.
     output_width: int | None = None
     output_height: int | None = None
@@ -72,8 +75,12 @@ class Config(pydantic.BaseModel):
         """Preprocess the values and then validate that all members are valid."""
         if not self.rosbag_path.exists():
             raise ValueError(f"Path '{self.rosbag_path}' does not exist")
+        if not self.image_topics:
+            raise ValueError("At least one image topic is required.")
         if len(self.image_topics) != len(self.camera_info_topics):
             raise ValueError("Need same number of image topics as camera info topics.")
+        if self.sync_threshold_ns <= 0:
+            raise ValueError("sync_threshold_ns must be positive.")
         if self.camera_optical_frames:
             if len(self.camera_optical_frames) != len(self.camera_info_topics):
                 raise ValueError(

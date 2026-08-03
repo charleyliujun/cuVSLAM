@@ -17,8 +17,10 @@
 
 #include "camera_rig_edex/camera_rig_edex.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <numeric>
+#include <stdexcept>
 
 #include "common/camera_id.h"
 #include "common/coordinate_system.h"
@@ -30,8 +32,20 @@
 
 namespace cuvslam::camera_rig_edex {
 
-int64_t CameraRigEdex::get_event_timestamp(const Event& event) {
-  return event.type == Frame ? event.frame_metadata.camera.at(0).timestamp_ns : event.imu_measurement.time_ns;
+int64_t CameraRigEdex::get_event_timestamp(const Event& event) const {
+  if (event.type == EventType::IMU) {
+    return event.imu_measurement.time_ns;
+  }
+  if (event.frame_metadata.camera.empty()) {
+    throw std::runtime_error{"Frame event contains no selected cameras"};
+  }
+
+  // The launcher passes images to Odometry::Track() in camera-id order, and Track() uses the
+  // first image's timestamp as the frame timestamp. Use the same camera here so interleaved IMU
+  // events are delivered in the exact order in which Odometry observes their timestamps.
+  const auto primary_camera = std::min_element(event.frame_metadata.camera.begin(), event.frame_metadata.camera.end(),
+                                               [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+  return primary_camera->second.timestamp_ns;
 }
 
 CameraRigEdex::CameraRigEdex(const std::string& edexFileName, const std::vector<CameraId>& useCameras)
@@ -68,15 +82,17 @@ void CameraRigEdex::setReplayForward(bool forward) {
 bool CameraRigEdex::getReplayForward() const { return replayForward_; }
 
 int64_t CameraRigEdex::getFirstTimestamp() const {
-  const Event& start_event = events_.front();
-  return start_event.type == Frame ? start_event.frame_metadata.camera.at(0).timestamp_ns
-                                   : start_event.imu_measurement.time_ns;
+  if (events_.empty()) {
+    throw std::runtime_error{"No EDEX events are loaded"};
+  }
+  return get_event_timestamp(events_.front());
 }
 
 int64_t CameraRigEdex::getLastTimestamp() const {
-  const Event& end_event = events_.back();
-  return end_event.type == Frame ? end_event.frame_metadata.camera.at(0).timestamp_ns
-                                 : end_event.imu_measurement.time_ns;
+  if (events_.empty()) {
+    throw std::runtime_error{"No EDEX events are loaded"};
+  }
+  return get_event_timestamp(events_.back());
 }
 
 bool CameraRigEdex::load_edex() {
@@ -152,6 +168,11 @@ ErrorCode CameraRigEdex::start() {
       }
       events_.push_back(std::move(event));
     }
+  }
+
+  if (std::none_of(events_.begin(), events_.end(), [](const Event& event) { return event.type == EventType::Frame; })) {
+    TraceError("EDEX contains no frames for the selected cameras");
+    return ErrorCode::E_Failure;
   }
 
   if (!edex_.imu_.imu_log_path_.empty()) {
@@ -243,11 +264,11 @@ ErrorCode CameraRigEdex::getFrame(Sources& sources, Metas& metas, Sources& masks
     log::Value<LogFrames>("frame_number", static_cast<int>(event.frame_metadata.frame_id));
   });
 
-  int i = 0;
   utils::ImageLoaderT nonTransformedImageInMemory;
   for (const auto& metadata_per_cam : event.frame_metadata.camera) {
     const auto& camera_image = metadata_per_cam.second.filename;
     CameraId cam_id = metadata_per_cam.first;
+    CameraEdex& camera = cameras_.at(cam_id);
     ImageSource& source = sources[cam_id];
     ImageSource& mask_source = masks_sources[cam_id];
     ImageMeta& meta = metas[cam_id];
@@ -265,11 +286,11 @@ ErrorCode CameraRigEdex::getFrame(Sources& sources, Metas& metas, Sources& masks
 
     const size_t w = matrix.cols();
     const size_t h = matrix.rows();
-    cameras_[i].data.resize(w * h);
+    camera.data.resize(w * h);
 
-    std::copy(matrix.data(), matrix.data() + w * h, cameras_[i].data.data());
+    std::copy(matrix.data(), matrix.data() + w * h, camera.data.data());
 
-    source.data = cameras_[i].data.data();
+    source.data = camera.data.data();
     meta.shape.width = static_cast<int>(w);
     meta.shape.height = static_cast<int>(h);
     // Pretend that frames are at 1 fps
@@ -290,9 +311,9 @@ ErrorCode CameraRigEdex::getFrame(Sources& sources, Metas& metas, Sources& masks
       const ImageMatrix<uint8_t>& mask_matrix = nonTransformedMaskInMemory.getImage();
       const size_t mask_w = mask_matrix.cols();
       const size_t mask_h = mask_matrix.rows();
-      cameras_[i].mask_data.resize(mask_w * mask_h);
-      std::copy(mask_matrix.data(), mask_matrix.data() + mask_w * mask_h, cameras_[i].mask_data.data());
-      mask_source.data = cameras_[i].mask_data.data();
+      camera.mask_data.resize(mask_w * mask_h);
+      std::copy(mask_matrix.data(), mask_matrix.data() + mask_w * mask_h, camera.mask_data.data());
+      mask_source.data = camera.mask_data.data();
       mask_source.type = ImageSource::U8;
       meta.mask_shape.width = static_cast<int>(mask_w);
       meta.mask_shape.height = static_cast<int>(mask_h);
@@ -305,12 +326,10 @@ ErrorCode CameraRigEdex::getFrame(Sources& sources, Metas& metas, Sources& masks
       dsource.type = ImageSource::F32;
       utils::DepthLoader nonTransformedDepthInMemory(depth_image.c_str());
       const ImageMatrix<float>& depth = nonTransformedDepthInMemory.getImage();
-      cameras_[i].depth.resize(w * h);
-      std::copy(depth.data(), depth.data() + w * h, cameras_[i].depth.data());
-      dsource.data = cameras_[i].depth.data();
+      camera.depth.resize(w * h);
+      std::copy(depth.data(), depth.data() + w * h, camera.depth.data());
+      dsource.data = camera.depth.data();
     }
-
-    i++;
   }
 
   ++frameIndex_;
@@ -338,6 +357,7 @@ bool CameraRigEdex::read_frame_metadata(const std::string& filename) {
 
   Json::Value root;
   std::string errors;
+  bool found_selected_frame = false;
   for (std::string line; std::getline(frame_meta_log, line);) {
     if (!JsonUtils::readJsonFromStringNoThrow(line, root, errors) || !CheckKey(root, {"frame_id", "cams"})) {
       TraceError("%s", errors.c_str());
@@ -381,7 +401,17 @@ bool CameraRigEdex::read_frame_metadata(const std::string& filename) {
         }
       }
     }
+    if (event.frame_metadata.camera.empty()) {
+      TraceWarning("Skipping frame %zu because it contains no selected cameras",
+                   static_cast<size_t>(event.frame_metadata.frame_id));
+      continue;
+    }
     events_.push_back(std::move(event));
+    found_selected_frame = true;
+  }
+  if (!found_selected_frame) {
+    TraceError("No frames contain any selected cameras in %s", filename.c_str());
+    return false;
   }
   return true;
 }

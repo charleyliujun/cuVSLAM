@@ -313,15 +313,28 @@ def run_executor(
 
 
 def synchronize_images(
-    timestamps_df: pd.DataFrame, images_base_path: pathlib.Path, sync_threshold_ns: int
+    timestamps_df: pd.DataFrame,
+    images_base_path: pathlib.Path,
+    sync_threshold_ns: int,
+    allow_partial_groups: bool = False,
 ) -> pd.DataFrame:
     """
     Synchronize the images based on their timestamp. This will also modify/move the images on
     disk. Returns a dataframe with the synchronized timestamps.
     """
-    # Our strategy is to iterate through the timestamps from the front. If all front stamps are
-    # inside of the threshold we have a match. Else we increment the index of the earliest
-    # timestamp in the front set.
+    if sync_threshold_ns <= 0:
+        raise ValueError("sync_threshold_ns must be positive")
+
+    if allow_partial_groups:
+        return _group_partial_images(
+            timestamps_df=timestamps_df,
+            images_base_path=images_base_path,
+            sync_threshold_ns=sync_threshold_ns,
+        )
+
+    # Iterate through the timestamps from the front. If all front stamps are inside of the
+    # threshold we have a match. Otherwise discard the earliest image. This preserves the legacy
+    # complete-group behavior used by stereo and inertial datasets.
 
     # Setup helper objects.
     topics = timestamps_df.columns
@@ -371,6 +384,111 @@ def synchronize_images(
     return synced_timestamp_df
 
 
+def _group_partial_images(
+    timestamps_df: pd.DataFrame,
+    images_base_path: pathlib.Path,
+    sync_threshold_ns: int,
+) -> pd.DataFrame:
+    """Group every image once, allowing each group to contain a subset of cameras."""
+    topics = list(timestamps_df.columns)
+    frames = []
+    for camera_idx, topic in enumerate(topics):
+        previous_timestamp = None
+        for old_frame_idx, value in enumerate(timestamps_df[topic]):
+            if pd.isna(value) or value < 0:
+                continue
+            timestamp = int(value)
+            if previous_timestamp is not None and timestamp <= previous_timestamp:
+                raise ValueError(
+                    f"Image timestamps for topic '{topic}' must be strictly increasing"
+                )
+            previous_timestamp = timestamp
+            frames.append((timestamp, camera_idx, topic, old_frame_idx))
+
+    frames.sort(key=lambda frame: (frame[0], frame[1], frame[3]))
+
+    groups = []
+    current_group = {}
+    group_start_timestamp = None
+    for frame in frames:
+        timestamp, _, topic, _ = frame
+        starts_next_group = bool(current_group) and (
+            topic in current_group
+            or timestamp - group_start_timestamp >= sync_threshold_ns
+        )
+        if starts_next_group:
+            groups.append(current_group)
+            current_group = {}
+            group_start_timestamp = None
+
+        if group_start_timestamp is None:
+            group_start_timestamp = timestamp
+        current_group[topic] = frame
+
+    if current_group:
+        groups.append(current_group)
+
+    synced_timestamps = {topic: [] for topic in topics}
+    renames = []
+    previous_group_timestamp = None
+    for group_idx, group in enumerate(groups):
+        primary_frame = min(group.values(), key=lambda frame: frame[1])
+        group_timestamp = primary_frame[0]
+        if (
+            previous_group_timestamp is not None
+            and group_timestamp <= previous_group_timestamp
+        ):
+            raise ValueError(
+                "Partial groups do not have strictly increasing canonical timestamps; "
+                "reduce sync_threshold_ns or remove duplicate capture timestamps"
+            )
+        previous_group_timestamp = group_timestamp
+
+        for topic in topics:
+            frame = group.get(topic)
+            if frame is None:
+                synced_timestamps[topic].append(-1)
+                continue
+            timestamp, _, _, old_frame_idx = frame
+            synced_timestamps[topic].append(timestamp)
+            old_path = get_image_path(images_base_path, topic, old_frame_idx)
+            new_path = get_image_path(images_base_path, topic, group_idx)
+            if old_path != new_path:
+                renames.append((old_path, new_path))
+
+    # Move all sources aside before assigning group-based names. A direct rename can overwrite an
+    # unprocessed source when a camera is absent from an earlier group (for example old frame 1 ->
+    # group 2 while old frame 2 still exists).
+    staged_renames = []
+    source_paths = {old_path for old_path, _ in renames}
+    for rename_idx, (old_path, new_path) in enumerate(renames):
+        temporary_path = old_path.with_name(
+            f".{old_path.name}.cuvslam-sync-{rename_idx}.tmp"
+        )
+        if not old_path.is_file():
+            raise FileNotFoundError(
+                f"Image selected for synchronization is missing: {old_path}"
+            )
+        if temporary_path.exists():
+            raise FileExistsError(
+                f"Temporary synchronization file already exists: {temporary_path}"
+            )
+        if new_path.exists() and new_path not in source_paths:
+            raise FileExistsError(
+                f"Synchronized image destination already exists: {new_path}"
+            )
+        staged_renames.append((old_path, temporary_path, new_path))
+
+    for old_path, temporary_path, _ in staged_renames:
+        old_path.rename(temporary_path)
+    for _, temporary_path, new_path in staged_renames:
+        temporary_path.rename(new_path)
+
+    synced_timestamp_df = pd.DataFrame(synced_timestamps)
+    synced_timestamp_df.to_csv(images_base_path / "synced_timestamps.csv")
+    return synced_timestamp_df
+
+
 def extract_frame_metadata(synced_timestamps_df: pd.DataFrame, config: Config) -> int:
     """Extract all frame metadata and store to disk. Returns the number of found frames."""
     topics = synced_timestamps_df.columns
@@ -381,12 +499,15 @@ def extract_frame_metadata(synced_timestamps_df: pd.DataFrame, config: Config) -
         timestamps = synced_timestamps_df.iloc[frame_idx]
         cams_list = []
         for camera_idx, topic in enumerate(topics):
+            timestamp = timestamps.iloc[camera_idx]
+            if pd.isna(timestamp) or timestamp < 0:
+                continue
             path = get_image_path(pathlib.Path("images"), topic, frame_idx)
             cams_list.append(
                 {
                     "id": camera_idx,
                     "filename": str(path),
-                    "timestamp": int(timestamps.iloc[camera_idx]),
+                    "timestamp": int(timestamp),
                 }
             )
         out_lines.append({"frame_id": frame_idx, "cams": cams_list})
@@ -417,6 +538,7 @@ def run_image_extraction(
         timestamps_df=timestamps_df,
         images_base_path=config.output_path / "images",
         sync_threshold_ns=config.sync_threshold_ns,
+        allow_partial_groups=config.allow_partial_groups,
     )
     num_frames = extract_frame_metadata(synced_timestamps_df, config)
     logging.info(f"Number of synced frames: {num_frames}")

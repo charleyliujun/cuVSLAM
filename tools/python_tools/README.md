@@ -46,9 +46,16 @@ rig_frame: camera_link
 # IMU topic (optional — omit for VO-only mode)
 imu_topic: /camera/imu
 
+# Preserve unmatched camera frames as partial groups for Multisensor mode (default: false)
+allow_partial_groups: true
+
 # ROS distribution of the bag (foxy, humble, iron, jazzy, kilted — default: humble)
 ros_distribution: humble
 ```
+
+Partial groups contain at most one image per camera and omit missing cameras from that frame's
+`cams` list. Leave `allow_partial_groups` disabled for stereo or inertial conversions that require
+a complete synchronized pair on every frame.
 
 ---
 

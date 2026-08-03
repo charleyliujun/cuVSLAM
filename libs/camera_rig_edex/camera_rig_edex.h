@@ -77,7 +77,7 @@ protected:
   bool read_frame_metadata(const std::string& filename);
   bool read_imu_data(const std::string& filename, const Matrix3T& transform);
   bool load_edex();
-  int64_t get_event_timestamp(const Event& event);
+  int64_t get_event_timestamp(const Event& event) const;
 
 public:
   // Paths stored inside the edex (image sequences, IMU log, frame-metadata) are resolved relative

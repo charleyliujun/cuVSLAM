@@ -38,12 +38,23 @@ output_format: png
 # Maximum threshold for timestamp synchronization, in nanoseconds. Default is 1ms.
 sync_threshold_ns: 1000000
 
+# Preserve unmatched frames as partial camera groups. Enable this for Multisensor mode when camera
+# streams do not always produce a complete synchronized group. Default is false so stereo/inertial
+# conversions continue to contain complete camera groups only.
+allow_partial_groups: true
+
 # Number of workers for image extraction, must be >=2. Default is number of cores on system.
 num_workers: 8
 
 # ROS distribution. Default is "humble".
 ros_distribution: humble
 ```
+
+When `allow_partial_groups` is enabled, every extracted image is written to exactly one chronological
+group. A group contains at most one image from each camera, and its timestamp span is always less than
+`sync_threshold_ns`. Missing cameras are omitted from that row's `cams` list in `frame_metadata.jsonl`.
+The cuVSLAM Multisensor mode accepts these changing camera subsets; use the default complete-group mode
+for tracking modes that require a synchronized stereo pair on every call.
 
 
 ## Running Extraction Tools

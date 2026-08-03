@@ -555,8 +555,9 @@ bool trackEdexDataSet(const std::string& edex_name, const Odometry::Config& odom
     for (CameraId cam_id : frame_camera_ids) {
       if (is_multisensor && IsMultisensorDepthCamera(odom_cfg, cam_id) &&
           (cam_id >= depth_sources.size() || depth_sources[cam_id].data == nullptr)) {
-        TraceWarning("Skipping camera %d at frame %zu because Multisensor depth is missing", cam_id, frame);
-        continue;
+        // Multisensor accepts per-frame depth drops. Keep the RGB image and let
+        // Odometry::Track() treat this camera as RGB-only for the current frame.
+        TraceWarning("Using camera %d without depth at Multisensor frame %zu", cam_id, frame);
       }
 
       const auto& src = cur_sources[cam_id];

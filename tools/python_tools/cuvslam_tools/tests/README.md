@@ -1,6 +1,6 @@
 # cuvslam_tools Unit Tests
 
-Run all tests in test_edex.py:
+Run all tests:
 ```sh
-python -m unittest -b cuvslam_tools.tests.test_edex
+python -m unittest discover -b -s cuvslam_tools/tests
 ```
